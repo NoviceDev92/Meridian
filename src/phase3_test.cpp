@@ -14,7 +14,7 @@ static void test_zone_records_and_nxdomain() {
     cfg.listen_port = 0;
     cfg.enable_tap  = false;
     DnsServer srv(cfg);
-    bool loaded = srv.zones().load_from_file("group_project/config/local_zones.conf");
+    bool loaded = srv.zones().load_from_file("config/local_zones.conf");
     assert(loaded);
     uint16_t port = srv.bound_port();
     std::thread t([&]() { srv.run(false); });
@@ -118,7 +118,7 @@ static void test_end_to_end_bootp_to_dns_handoff() {
     up_cfg.listen_port = 0;
     up_cfg.enable_tap  = false;
     DnsServer upstream(up_cfg);
-    assert(upstream.zones().load_from_file("group_project/config/upstream_zones.conf"));
+    assert(upstream.zones().load_from_file("config/upstream_zones.conf"));
     std::thread up_thread([&]() { upstream.run(false); });
 
     // Start Local DNS
@@ -128,7 +128,7 @@ static void test_end_to_end_bootp_to_dns_handoff() {
     loc_cfg.upstream_port = upstream.bound_port();
     loc_cfg.enable_tap    = false;
     DnsServer local_dns(loc_cfg);
-    assert(local_dns.zones().load_from_file("group_project/config/local_zones.conf"));
+    assert(local_dns.zones().load_from_file("config/local_zones.conf"));
     std::thread loc_thread([&]() { local_dns.run(false); });
 
     // Start BOOTP Server advertising DNS Option 6

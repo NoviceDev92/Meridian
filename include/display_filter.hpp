@@ -112,6 +112,11 @@ public:
             "dns.response_in", "dns.response_to", "dns.time", "dns.retransmission",
             "dns.retransmit_request_in",
             "_ws.malformed", "_ws.expert", "_ws.expert.severity",
+            // ThreatDetector (analysis.hpp)
+            "security", "dns.security.unsolicited", "dns.security.duplicate_response",
+            "dns.security.question_mismatch", "dns.security.id_bruteforce",
+            "dns.security.suspicious_name", "dns.security.nxdomain_burst",
+            "bootp.security.rogue_server",
         };
         return k;
     }

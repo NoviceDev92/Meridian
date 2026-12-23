@@ -69,6 +69,13 @@ public:
         std::ifstream fin(path, std::ios::binary);
         if (!fin.is_open()) { error = "cannot open file"; return false; }
         std::vector<uint8_t> data((std::istreambuf_iterator<char>(fin)), std::istreambuf_iterator<char>());
+        return read_records_from_buffer(data, out, error);
+    }
+
+    // Same as read_records, but parses bytes already in memory (used by the
+    // fuzzer so that malformed capture files can be tested without disk I/O).
+    static bool read_records_from_buffer(const std::vector<uint8_t>& data, std::vector<RawRecord>& out,
+                                         std::string& error) {
         out.clear();
         if (data.size() < 24) { error = "file too short to be a capture"; return false; }
 
