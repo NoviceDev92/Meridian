@@ -15,3 +15,9 @@ build/
 *.user
 Thumbs.db
 .DS_Store
+
+# ...except the sample captures shipped with the repo
+!samples/*.pcap
+
+# Fuzzer output
+fuzz-findings/

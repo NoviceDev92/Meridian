@@ -33,7 +33,7 @@ int main() {
         up_cfg.server_ip   = "8.8.8.8";
         up_cfg.tap_port    = tap_port;
         DnsServer upstream(up_cfg);
-        assert(upstream.zones().load_from_file("group_project/config/upstream_zones.conf"));
+        assert(upstream.zones().load_from_file("config/upstream_zones.conf"));
         std::thread up_thread([&]() { upstream.run(false); });
 
         DnsServerConfig loc_cfg;
@@ -43,7 +43,7 @@ int main() {
         loc_cfg.upstream_port = upstream.bound_port();
         loc_cfg.tap_port      = tap_port;
         DnsServer local_dns(loc_cfg);
-        assert(local_dns.zones().load_from_file("group_project/config/local_zones.conf"));
+        assert(local_dns.zones().load_from_file("config/local_zones.conf"));
         std::thread loc_thread([&]() { local_dns.run(false); });
 
         // 3. Start BOOTP Server with Tap enabled
@@ -122,7 +122,7 @@ int main() {
         assert(up_pkts.size() == 2);
 
         // Export to .pcap and reload
-        const std::string pcap_path = "group_project/build/phase4_capture.pcap";
+        const std::string pcap_path = "build/phase4_capture.pcap";
         assert(session.export_pcap(pcap_path));
 
         CaptureSession reloaded;

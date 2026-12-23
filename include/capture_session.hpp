@@ -22,6 +22,7 @@ namespace netproto {
 //   UDP :9999 -> TapEnvelope::deserialize_tap -> EndpointResolver (fix
 //   loopback addresses) -> to_wire_frame (Eth+IPv4+UDP, real checksums) ->
 //   PacketDissector -> TransactionTracker (request/response pairing) ->
+//   ThreatDetector (security Expert Info) ->
 //   packet store -> callback (GUI posts WM_APP_NEW_PACKET)
 // ============================================================================
 class CaptureSession {
@@ -67,6 +68,7 @@ public:
         records_.clear();
         first_ts_us_ = 0;
         tracker_.reset();
+        detector_.reset();
         resolver_.reset();
     }
 
@@ -122,6 +124,7 @@ public:
         packets_ = std::move(loaded);
         first_ts_us_ = first;
         tracker_.process_all(packets_);
+        detector_.process_all(packets_);
         resolver_.reset();
         records_.clear();
         for (const auto& r : recs) {
@@ -162,6 +165,7 @@ private:
             packets_.push_back(PacketDissector::dissect_wire_frame(no++, r.ts_us, rel, r.frame, r.hint));
         }
         tracker_.process_all(packets_);
+        detector_.process_all(packets_);
     }
 
     void listen_loop() {
@@ -207,6 +211,7 @@ private:
                             no, rec.ts_us, rel, rec.frame, rec.hint));
                         records_.push_back(std::move(rec));
                         tracker_.process(packets_, packets_.size() - 1);
+                        detector_.process(packets_, packets_.size() - 1);
                         pkt = packets_.back();
                     }
                 }
@@ -231,6 +236,7 @@ private:
     uint64_t first_ts_us_ = 0;
     std::vector<TapRecord> records_;
     TransactionTracker tracker_;
+    ThreatDetector detector_;
     EndpointResolver resolver_;
     std::atomic<uint64_t> reorder_generation_{0};
 };

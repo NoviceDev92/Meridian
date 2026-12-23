@@ -53,6 +53,23 @@ inline const char* dns_type_name(uint16_t t) {
     return "UNKNOWN";
 }
 
+// Transaction IDs are the main thing an off-path attacker must guess to forge
+// a DNS answer, so they come straight from the OS entropy source rather than
+// from a seeded PRNG whose state can be recovered from observed outputs.
+inline uint16_t dns_random_id() {
+    static std::random_device rd;
+    return static_cast<uint16_t>(rd() & 0xFFFF);
+}
+
+// True when a response echoes exactly the question we asked (RFC 5452 sec. 3:
+// ID, source address and question must all match before an answer is used).
+inline bool dns_question_matches(const DnsMessage& resp, const DnsQuestion& q) {
+    if (resp.questions.size() != 1) return false;
+    const auto& rq = resp.questions[0];
+    return rq.qtype == q.qtype && rq.qclass == q.qclass &&
+           normalize_domain(rq.qname) == normalize_domain(q.qname);
+}
+
 inline const char* dns_rcode_name(uint8_t rc) {
     switch (static_cast<DnsRCode>(rc)) {
         case DnsRCode::NO_ERR:   return "NOERROR";
@@ -176,6 +193,8 @@ private:
 // ============================================================================
 class DnsCache {
 public:
+    static constexpr uint32_t MAX_TTL_SECS = 86400;  // one day, like common resolvers
+
     struct CacheEntry {
         std::vector<DnsResourceRecord> records;
         std::chrono::steady_clock::time_point expires_at;
@@ -190,6 +209,9 @@ public:
             min_ttl = std::min(min_ttl, rr.ttl);
         }
         if (min_ttl == 0) return; // TTL=0 means do not cache
+        // An upstream (or a forged answer) choosing TTL 2^31 would otherwise
+        // pin the entry for 68 years.
+        min_ttl = std::min(min_ttl, MAX_TTL_SECS);
 
         std::lock_guard<std::mutex> lk(mu_);
         CacheKey key{normalize_domain(qname), qtype};
@@ -317,8 +339,13 @@ private:
         up_sock.bind(0, "127.0.0.1");
         up_sock.set_timeout_ms(cfg_.upstream_timeout_ms);
 
+        (void)orig_id;
         DnsMessage fwd;
-        fwd.id       = static_cast<uint16_t>(orig_id ^ 0x5A5A);
+        // Previously orig_id ^ 0x5A5A: the client chooses orig_id, so anyone
+        // who can send us a query knew the upstream ID in advance and only had
+        // to race the real answer. A fresh random ID plus the OS-chosen random
+        // source port of up_sock gives ~32 bits an off-path forger must guess.
+        fwd.id       = dns_random_id();
         fwd.flags.qr = false;
         fwd.flags.rd = true;
         fwd.questions.push_back(q);
@@ -339,25 +366,88 @@ private:
                       << cfg_.upstream_ip << ":" << cfg_.upstream_port << "\n";
         }
 
-        std::vector<uint8_t> up_rx;
-        std::string up_src;
-        uint16_t up_port = 0;
-        int n = up_sock.recv_from(up_rx, up_src, up_port);
-        if (n <= 0) {
-            out_rcode = static_cast<uint8_t>(DnsRCode::SERVFAIL);
-            return false;
-        }
+        // Wait for a reply that passes every check. Anything else is ignored
+        // and we keep listening until the deadline: giving up on the first
+        // bad packet would let one forged datagram turn the answer into
+        // SERVFAIL, and the genuine reply may still be on its way.
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(cfg_.upstream_timeout_ms);
+        while (true) {
+            auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now()).count();
+            if (left <= 0) break;
+            up_sock.set_timeout_ms(static_cast<uint32_t>(left));
 
-        DnsMessage up_resp = DnsMessage::deserialize(up_rx.data(), up_rx.size());
-        if (up_resp.id != fwd.id || !up_resp.flags.qr) {
-            out_rcode = static_cast<uint8_t>(DnsRCode::SERVFAIL);
-            return false;
-        }
+            std::vector<uint8_t> up_rx;
+            std::string up_src;
+            uint16_t up_port = 0;
+            int n = up_sock.recv_from(up_rx, up_src, up_port);
+            if (n == 0) break;      // timed out
+            if (n < 0) continue;
 
-        out_rcode   = up_resp.flags.rcode;
-        out_answers = std::move(up_resp.answers);
-        return true;
+            std::string why;
+            DnsMessage up_resp;
+            if (up_src != cfg_.upstream_ip || up_port != cfg_.upstream_port) {
+                why = "unexpected source " + up_src + ":" + std::to_string(up_port);
+            } else {
+                try {
+                    up_resp = DnsMessage::deserialize(up_rx.data(), up_rx.size());
+                    if (!up_resp.flags.qr) why = "not a response";
+                    else if (up_resp.id != fwd.id) why = "transaction ID mismatch";
+                    else if (!dns_question_matches(up_resp, q)) why = "question section mismatch";
+                } catch (const std::exception& ex) {
+                    why = std::string("malformed (") + ex.what() + ")";
+                }
+            }
+            if (!why.empty()) {
+                ++rejected_upstream_replies_;
+                if (verbose) {
+                    std::cout << "[DNS SERVER]   !! Ignored upstream reply: " << why << "\n";
+                }
+                continue;
+            }
+
+            out_rcode   = up_resp.flags.rcode;
+            out_answers = in_bailiwick(up_resp.answers, q.qname);
+            return true;
+        }
+        out_rcode = static_cast<uint8_t>(DnsRCode::SERVFAIL);
+        return false;
     }
+
+    // Keeps only answer records that belong to the CNAME chain starting at
+    // qname. An answer for "web.lab.local" that also carries an A record for
+    // "bank.example" is a classic cache-poisoning trick: never cache that.
+    static std::vector<DnsResourceRecord> in_bailiwick(const std::vector<DnsResourceRecord>& answers,
+                                                       const std::string& qname) {
+        std::vector<DnsResourceRecord> kept;
+        std::string owner = normalize_domain(qname);
+        for (size_t hop = 0; hop < answers.size(); ++hop) {
+            bool advanced = false;
+            for (const auto& rr : answers) {
+                if (normalize_domain(rr.name) != owner) continue;
+                if (std::find_if(kept.begin(), kept.end(), [&](const DnsResourceRecord& k) {
+                        return k.name == rr.name && k.type == rr.type && k.rdata == rr.rdata;
+                    }) != kept.end()) continue;
+                kept.push_back(rr);
+                if (rr.type == static_cast<uint16_t>(DnsType::CNAME)) {
+                    try {
+                        PacketReader pr(rr.rdata);
+                        owner = normalize_domain(decode_dns_name(pr));
+                        advanced = true;
+                    } catch (const std::exception&) {}
+                }
+            }
+            if (!advanced) break;
+        }
+        return kept;
+    }
+
+public:
+    // How many upstream replies failed validation (exposed for tests).
+    uint64_t rejected_upstream_replies() const { return rejected_upstream_replies_.load(); }
+
+private:
 
     void handle_query(const std::vector<uint8_t>& rx_buf,
                       const std::string& peer_ip,
@@ -455,7 +545,8 @@ private:
     DnsZoneStore zones_;
     DnsCache cache_;
     std::atomic<bool> running_{false};
-    std::mt19937 rng_;
+    std::atomic<uint64_t> rejected_upstream_replies_{0};
+    std::mt19937 rng_;  // only drives the packet-drop simulation, never IDs
 };
 
 // ============================================================================
@@ -494,9 +585,7 @@ public:
         UdpSocket sock;
         sock.bind(0, "0.0.0.0");
 
-        std::random_device rd;
-        std::mt19937 gen(rd());
-        uint16_t qid = static_cast<uint16_t>(gen() & 0xFFFF);
+        const uint16_t qid = dns_random_id();
 
         DnsMessage query;
         query.id       = qid;
@@ -527,15 +616,41 @@ public:
                           << ", id=0x" << std::hex << qid << std::dec << ")\n";
             }
 
-            std::vector<uint8_t> rx_buf;
-            std::string peer_ip;
-            uint16_t peer_port = 0;
-            int n = sock.recv_from(rx_buf, peer_ip, peer_port);
-            if (n <= 0) continue;
+            // Read until this attempt's deadline. A reply that fails any check
+            // is dropped WITHOUT ending the attempt: before, each forged or
+            // stray datagram burned one retry and triggered a resend.
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(opts_.timeout_ms);
+            while (true) {
+                auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - std::chrono::steady_clock::now()).count();
+                if (left <= 0) break;
+                sock.set_timeout_ms(static_cast<uint32_t>(left));
 
-            try {
-                DnsMessage resp = DnsMessage::deserialize(rx_buf.data(), rx_buf.size());
-                if (!resp.flags.qr || resp.id != qid) continue;
+                std::vector<uint8_t> rx_buf;
+                std::string peer_ip;
+                uint16_t peer_port = 0;
+                int n = sock.recv_from(rx_buf, peer_ip, peer_port);
+                if (n == 0) break;
+                if (n < 0) continue;
+
+                DnsMessage resp;
+                try {
+                    resp = DnsMessage::deserialize(rx_buf.data(), rx_buf.size());
+                } catch (const std::exception&) {
+                    ++rejected_replies_;
+                    continue;
+                }
+                if (peer_ip != opts_.server_ip || peer_port != opts_.server_port ||
+                    !resp.flags.qr || resp.id != qid || !dns_question_matches(resp, query.questions[0])) {
+                    ++rejected_replies_;
+                    if (opts_.verbose) {
+                        std::cout << "[DNS CLIENT] Ignored reply from " << peer_ip << ":" << peer_port
+                                  << " (id=0x" << std::hex << resp.id << std::dec
+                                  << ", expected 0x" << std::hex << qid << std::dec << ")\n";
+                    }
+                    continue;
+                }
 
                 result.rcode         = resp.flags.rcode;
                 result.authoritative = resp.flags.aa;
@@ -548,20 +663,26 @@ public:
                         result.resolved_ip = rr.rdata_as_ipv4();
                     } else if (rr.type == static_cast<uint16_t>(DnsType::PTR) ||
                                rr.type == static_cast<uint16_t>(DnsType::CNAME)) {
-                        PacketReader pr(rr.rdata);
-                        result.resolved_name = decode_dns_name(pr);
+                        try {
+                            PacketReader pr(rr.rdata);
+                            result.resolved_name = decode_dns_name(pr);
+                        } catch (const std::exception&) {}
                     }
                 }
                 return result;
-            } catch (const std::exception&) {}
+            }
         }
 
         return result;
     }
 
+    // Replies dropped because they failed validation (exposed for tests).
+    uint64_t rejected_replies() const { return rejected_replies_; }
+
 private:
     DnsClientOptions opts_;
     TapMirror tap_;
+    uint64_t rejected_replies_ = 0;
 };
 
 } // namespace netproto

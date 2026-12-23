@@ -837,6 +837,12 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                         int idx = static_cast<int>(cd->nmcd.dwItemSpec);
                         if (idx >= 0 && idx < static_cast<int>(g_app->displayed.size())) {
                             const auto& pkt = g_app->displayed[idx];
+                            if (pkt.has_field("security")) {
+                                // Like Wireshark's "Bad TCP" rule: impossible to miss
+                                cd->clrTextBk = RGB(25, 25, 30);
+                                cd->clrText   = RGB(255, 120, 100);
+                                return CDRF_NEWFONT;
+                            }
                             if (pkt.expert_level == ExpertLevel::Error) {
                                 cd->clrTextBk = RGB(255, 92, 92);   // Bad checksum / malformed
                             } else if (pkt.info.find("NXDOMAIN") != std::string::npos ||
@@ -938,7 +944,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
 
     HWND hwnd = CreateWindowExA(
         0, "MiniWiresharkMain",
-        "Mini-Wireshark — Custom BOOTP & DNS Protocol Analyzer",
+        "Mini-Wireshark - Custom BOOTP & DNS Protocol Analyzer",
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT, 1120, 760,
         nullptr, nullptr, hInstance, nullptr);
@@ -946,6 +952,37 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     if (!hwnd) return 1;
     ShowWindow(hwnd, nCmdShow);
     UpdateWindow(hwnd);
+
+    // Wireshark-style startup options:  mini_wireshark.exe [file.pcap] [-Y "filter"]
+    std::string open_path, start_filter;
+    for (int i = 1; i < __argc; ++i) {
+        std::string a = __argv[i];
+        if ((a == "-Y" || a == "--filter") && i + 1 < __argc) start_filter = __argv[++i];
+        else if (a == "-r" && i + 1 < __argc) open_path = __argv[++i];
+        else if (!a.empty() && a[0] != '-') open_path = a;
+    }
+    if (!start_filter.empty()) {
+        SetWindowTextA(g_app->hwnd_flt_edt, start_filter.c_str());
+        g_app->active_filter   = start_filter;
+        g_app->compiled_filter = DisplayFilter::compile(start_filter);
+    }
+    if (!open_path.empty()) {
+        // As with "Open .pcap": stop live capture so tap packets don't mix in
+        if (g_app->session.is_running()) stop_capture();
+        std::string err;
+        if (g_app->session.import_pcap(open_path, &err)) {
+            refresh_packet_list(false);
+            if (!g_app->displayed.empty()) {  // show the first match's tree + bytes
+                ListView_SetItemState(g_app->hwnd_list, 0, LVIS_SELECTED | LVIS_FOCUSED,
+                                      LVIS_SELECTED | LVIS_FOCUSED);
+            }
+        } else {
+            std::string m = "Failed to load " + open_path + ": " + err;
+            MessageBoxA(hwnd, m.c_str(), "Mini-Wireshark", MB_ICONERROR);
+        }
+    } else if (!start_filter.empty()) {
+        refresh_packet_list(false);
+    }
 
     MSG msg{};
     while (GetMessage(&msg, nullptr, 0, 0) > 0) {

@@ -196,6 +196,10 @@ public:
 
     void read_bytes(uint8_t* out, size_t count) {
         ensure(count);
+        // A zero-length field (DNS OPT RDATA, empty BOOTP option) arrives here
+        // with out == nullptr (empty vector's data()); memcpy(nullptr, p, 0)
+        // is undefined behaviour. Found by fuzz_parsers under UBSan.
+        if (count == 0) return;
         std::memcpy(out, data_ + pos_, count);
         pos_ += count;
     }
@@ -363,6 +367,11 @@ struct BootpPacket {
                 opt.tag == static_cast<uint8_t>(BootpOptionTag::END)) {
                 continue;
             }
+            if (opt.value.size() > 255) {
+                // The length is one byte on the wire; writing more would
+                // desynchronise every option that follows.
+                throw std::invalid_argument("BOOTP option " + std::to_string(opt.tag) + " longer than 255 bytes");
+            }
             w.write_u8(opt.tag);
             w.write_u8(static_cast<uint8_t>(opt.value.size()));
             w.write_bytes(opt.value.data(), opt.value.size());
@@ -518,6 +527,10 @@ struct DnsResourceRecord {
     }
 };
 
+// RFC 1035 section 2.3.4: a name is at most 255 octets on the wire
+// (length bytes + label bytes + the terminating zero).
+constexpr size_t DNS_MAX_NAME_WIRE_LEN = 255;
+
 inline void encode_dns_name(PacketWriter& w, const std::string& name) {
     if (name.empty() || name == ".") {
         w.write_u8(0);
@@ -525,9 +538,12 @@ inline void encode_dns_name(PacketWriter& w, const std::string& name) {
     }
     std::istringstream iss(name);
     std::string label;
+    size_t wire_len = 1;
     while (std::getline(iss, label, '.')) {
         if (label.empty()) continue;
         if (label.size() > 63) throw std::invalid_argument("DNS label > 63 chars");
+        wire_len += 1 + label.size();
+        if (wire_len > DNS_MAX_NAME_WIRE_LEN) throw std::invalid_argument("DNS name > 255 octets");
         w.write_u8(static_cast<uint8_t>(label.size()));
         w.write_bytes(reinterpret_cast<const uint8_t*>(label.data()), label.size());
     }
@@ -539,9 +555,11 @@ inline std::string decode_dns_name(PacketReader& r) {
     size_t jumps = 0;
     size_t return_pos = 0;
     bool jumped = false;
+    size_t wire_len = 1;  // the terminating zero
 
-    while (!r.eof()) {
-        uint8_t len = r.read_u8();
+    while (true) {
+        const size_t label_pos = r.pos();
+        uint8_t len = r.read_u8();  // throws if the name runs off the end
         if (len == 0) {
             break;
         }
@@ -549,6 +567,12 @@ inline std::string decode_dns_name(PacketReader& r) {
         if ((len & 0xC0) == 0xC0) {
             uint8_t low = r.read_u8();
             uint16_t offset = static_cast<uint16_t>(((len & 0x3F) << 8) | low);
+            // A pointer may only refer to a name that appeared EARLIER in the
+            // message. Requiring that makes loops (a pointer to itself, or
+            // A -> B -> A) impossible instead of merely capped.
+            if (offset >= label_pos) {
+                throw std::runtime_error("DNS name compression pointer does not point backwards");
+            }
             if (!jumped) {
                 return_pos = r.pos();
                 jumped = true;
@@ -559,8 +583,18 @@ inline std::string decode_dns_name(PacketReader& r) {
             r.seek(offset);
             continue;
         }
+        if ((len & 0xC0) != 0) {
+            // 01xxxxxx / 10xxxxxx are reserved label types (RFC 6891 sec. 5)
+            throw std::runtime_error("Unsupported DNS label type");
+        }
         if (r.remaining() < len) {
             throw std::runtime_error("Truncated DNS label");
+        }
+        wire_len += 1u + len;
+        if (wire_len > DNS_MAX_NAME_WIRE_LEN) {
+            // Without this cap, many questions that all point at one long
+            // name made a 60 KB packet expand into ~430 MB of dissection.
+            throw std::runtime_error("DNS name longer than 255 octets");
         }
         if (!result.empty()) result.push_back('.');
         std::vector<uint8_t> label_bytes(len);

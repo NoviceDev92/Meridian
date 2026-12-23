@@ -14,7 +14,7 @@ int main(int argc, char* argv[]) {
     try {
         SocketRuntime runtime;
         DnsServerConfig cfg;
-        std::string zone_file = "group_project/config/local_zones.conf";
+        std::string zone_file = "config/local_zones.conf";
 
         for (int i = 1; i + 1 < argc; ++i) {
             std::string arg = argv[i];

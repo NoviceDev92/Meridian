@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux build + tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (-Werror) and run all test suites
+        run: ./build.sh test
+
+  sanitizers:
+    name: Linux tests under ASan + UBSan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build with -fsanitize=address,undefined and run all test suites
+        run: ./build.sh asan
+
+  fuzz:
+    name: Parser fuzzing (ASan + UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fuzz every parser for 200k inputs
+        env:
+          FUZZ_ITERATIONS: "200000"
+          FUZZ_SEED: ${{ github.run_number }}   # new inputs each run; the seed is in the log
+        run: ./build.sh fuzz
+      - name: Upload crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-findings
+          path: build/fuzz-findings/
+
+  windows:
+    name: Windows (MinGW) build incl. GUI + tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc
+      - name: Put MinGW g++ on PATH
+        shell: pwsh
+        run: echo "${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin" >> $env:GITHUB_PATH
+      - name: Build all 14 targets
+        shell: pwsh
+        run: ./build_all.ps1
+      - name: Run all test suites
+        shell: pwsh
+        run: |
+          $failed = @()
+          foreach ($t in "phase1_test","phase2_test","phase3_test","phase4_test","phase5_test","phase6_security_test") {
+            Write-Host "=== $t ==="
+            & ".\build\$t.exe"
+            if ($LASTEXITCODE -ne 0) { $failed += $t }
+          }
+          if ($failed) { throw "Failed: $($failed -join ', ')" }
